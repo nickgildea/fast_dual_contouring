@@ -16,7 +16,7 @@
 //     (the positions and normals of the collapsed edge should be supplied)
 //
 // Usage:
-// 
+//
 // SSE registers:
 //
 //	__m128 position[2] = { ... };
@@ -39,6 +39,7 @@
 //	float error = qef_solve_from_points_3d(&positions[0].x, &normals[0].x, 2, &solvedPos.x);
 //
 
+#include	<stddef.h>
 #include	<xmmintrin.h>
 #include	<immintrin.h>
 
@@ -78,6 +79,12 @@ float qef_solve_from_points_3d(
 
 #ifdef QEF_INCLUDE_IMPL
 
+#ifdef _MSC_VER
+#define QEF_ALIGN16 __declspec(align(16))
+#else
+#define QEF_ALIGN16 __attribute__((aligned(16)))
+#endif
+
 union Mat4x4
 {
 	float	m[4][4];
@@ -91,7 +98,7 @@ const float PSUEDO_INVERSE_THRESHOLD = 0.001f;
 
 static inline __m128 vec4_abs(const __m128& x)
 {
-	static const __m128 mask = _mm_set1_ps(-0.f);
+	const __m128 mask = _mm_set1_ps(-0.f);
 	return _mm_andnot_ps(mask, x);
 }
 
@@ -112,8 +119,6 @@ static inline float vec4_dot(const __m128& a, const __m128& b)
 
 static inline __m128 vec4_mul_m4x4(const __m128& a, const Mat4x4& B)
 {
-	auto bob = _mm_shuffle_ps(a, a, 0x00);
-	
 	__m128 result = _mm_mul_ps(_mm_shuffle_ps(a, a, 0x00), B.row[0]);
 	result = _mm_add_ps(result, _mm_mul_ps(_mm_shuffle_ps(a, a, 0x55), B.row[1]));
 	result = _mm_add_ps(result, _mm_mul_ps(_mm_shuffle_ps(a, a, 0xaa), B.row[2]));
@@ -123,230 +128,90 @@ static inline __m128 vec4_mul_m4x4(const __m128& a, const Mat4x4& B)
 
 // ----------------------------------------------------------------------------
 
-static inline __m256 avx_vec4_mul_m4x4(const __m256& a, const Mat4x4& B)
+// Compute Givens (c, s) using scalar SSE instructions matching _mm_*_ps lane-0
+// arithmetic (including hardware _mm_rsqrt_ss) without 4-lane broadcast/extract
+// or data-dependent branching on tau >= 0.
+static inline void givens_coeffs_sym_scalar(
+	float a_pp,
+	float a_pq,
+	float a_qq,
+	float& c_result,
+	float& s_result)
 {
-	__m256 result;
-	result = _mm256_mul_ps(_mm256_shuffle_ps(a, a, 0x00), _mm256_broadcast_ps(&B.row[0]));
-	result = _mm256_add_ps(result, _mm256_mul_ps(_mm256_shuffle_ps(a, a, 0x55), _mm256_broadcast_ps(&B.row[1])));
-	result = _mm256_add_ps(result, _mm256_mul_ps(_mm256_shuffle_ps(a, a, 0xaa), _mm256_broadcast_ps(&B.row[2])));
-	result = _mm256_add_ps(result, _mm256_mul_ps(_mm256_shuffle_ps(a, a, 0xff), _mm256_broadcast_ps(&B.row[3])));
-
-	return result;
-}
-
-// ----------------------------------------------------------------------------
-
-static void m4x4_mul_m4x4(Mat4x4& out, const Mat4x4& A, const Mat4x4& B)
-{
-	out.row[0] = vec4_mul_m4x4(A.row[0], B);
-	out.row[1] = vec4_mul_m4x4(A.row[1], B);
-	out.row[2] = vec4_mul_m4x4(A.row[2], B);
-	out.row[3] = vec4_mul_m4x4(A.row[3], B);
-}
-
-
-// ----------------------------------------------------------------------------
-
-static void givens_coeffs_sym(__m128& c_result, __m128& s_result, const Mat4x4& vtav, const int a, const int b)
-{
-	__m128 simd_pp = _mm_set_ps(
-		0.f,
-		vtav.row[a].m128_f32[a],
-		vtav.row[a].m128_f32[a],
-		vtav.row[a].m128_f32[a]);
-
-	__m128 simd_pq = _mm_set_ps(
-		0.f,
-		vtav.row[a].m128_f32[b],
-		vtav.row[a].m128_f32[b],
-		vtav.row[a].m128_f32[b]);
-
-	__m128 simd_qq = _mm_set_ps(
-		0.f,
-		vtav.row[b].m128_f32[b],
-		vtav.row[b].m128_f32[b],
-		vtav.row[b].m128_f32[b]);
-
-	static const __m128 zeros = _mm_set1_ps(0.f);
-	static const __m128 ones  = _mm_set1_ps(1.f);
-	static const __m128 twos  = _mm_set1_ps(2.f);
+	const __m128 pp = _mm_set_ss(a_pp);
+	const __m128 pq = _mm_set_ss(a_pq);
+	const __m128 qq = _mm_set_ss(a_qq);
+	const __m128 one = _mm_set_ss(1.f);
+	const __m128 two = _mm_set_ss(2.f);
+	const __m128 zero = _mm_setzero_ps();
+	const __m128 sign_mask = _mm_set_ss(-0.f);
 
 	// tau = (a_qq - a_pp) / (2.f * a_pq);
-	__m128 pq2 = _mm_mul_ps(simd_pq, twos);
-	__m128 qq_sub_pp = _mm_sub_ps(simd_qq, simd_pp);
-	__m128 tau = _mm_div_ps(qq_sub_pp, pq2);
+	const __m128 tau = _mm_div_ss(_mm_sub_ss(qq, pp), _mm_mul_ss(pq, two));
 
 	// stt = sqrt(1.f + tau * tau);
-	__m128 tau_sq = _mm_mul_ps(tau, tau);
-	__m128 tau_sq_1 = _mm_add_ps(tau_sq, ones);
-	__m128 stt = _mm_sqrt_ps(tau_sq_1);
-	
+	const __m128 stt = _mm_sqrt_ss(_mm_add_ss(_mm_mul_ss(tau, tau), one));
+
 	// tan = 1.f / ((tau >= 0.f) ? (tau + stt) : (tau - stt));
-	__m128 tan_gt = _mm_add_ps(tau, stt);
-	__m128 tan_lt = _mm_sub_ps(tau, stt);
-	__m128 tan_cmp = _mm_cmpge_ps(tau, zeros);
-	__m128 tan_cmp_gt = _mm_and_ps(tan_cmp, tan_gt);
-	__m128 tan_cmp_lt = _mm_andnot_ps(tan_cmp, tan_lt);
-	__m128 tan_inv = _mm_or_ps(tan_cmp_gt, tan_cmp_lt);
-	__m128 tan = _mm_div_ps(ones, tan_inv);
+	const __m128 neg_tau = _mm_cmplt_ss(tau, zero);
+	const __m128 signed_stt = _mm_xor_ps(stt, _mm_and_ps(neg_tau, sign_mask));
+	const __m128 tan = _mm_div_ss(one, _mm_add_ss(tau, signed_stt));
 
-	// c = rsqrt(1.f + tan * tan);
-	__m128 tan_sq = _mm_mul_ps(tan, tan);
-	__m128 tan_sq_1 = _mm_add_ps(ones, tan_sq);
-	__m128 c = _mm_rsqrt_ps(tan_sq_1);
+	// c = rsqrt(1.f + tan * tan); s = tan * c;
+	const __m128 c = _mm_rsqrt_ss(_mm_add_ss(one, _mm_mul_ss(tan, tan)));
+	const __m128 s = _mm_mul_ss(tan, c);
 
-	// s = tan * c;
-	__m128 s = _mm_mul_ps(tan, c);
-
-	// if pq == 0.0: c = 1.f, s = 0.f
-	__m128 pq_cmp = _mm_cmpeq_ps(simd_pq, zeros);
-
-	__m128 c_true = _mm_and_ps(pq_cmp, ones);
-	__m128 c_false = _mm_andnot_ps(pq_cmp, c);
-	c_result = _mm_or_ps(c_true, c_false);
-
-	__m128 s_true = _mm_and_ps(pq_cmp, zeros);
-	__m128 s_false = _mm_andnot_ps(pq_cmp, s);
-	s_result = _mm_or_ps(s_true, s_false);
+	c_result = _mm_cvtss_f32(c);
+	s_result = _mm_cvtss_f32(s);
 }
 
 // ----------------------------------------------------------------------------
 
-static void rotateq_xy(Mat4x4& vtav, const __m128& c, const __m128& s, const int a, const int b)
+static inline void rotate_sym_pair(
+	float& a_pp,
+	float& a_qq,
+	float& a_pq,
+	float& a_pr,
+	float& a_qr,
+	__m128& v_col_p,
+	__m128& v_col_q)
 {
-	__m128 u = _mm_set_ps(
-		0.f,
-		vtav.row[a].m128_f32[a],
-		vtav.row[a].m128_f32[a],
-		vtav.row[a].m128_f32[a]);
-
-	__m128 v = _mm_set_ps(
-		0.f,
-		vtav.row[b].m128_f32[b],
-		vtav.row[b].m128_f32[b],
-		vtav.row[b].m128_f32[b]);
-
-	__m128 A = _mm_set_ps(
-		0.f,
-		vtav.row[a].m128_f32[b],
-		vtav.row[a].m128_f32[b],
-		vtav.row[a].m128_f32[b]);
-
-	static const __m128 twos = _mm_set1_ps(2.f);
-
-	__m128 cc = _mm_mul_ps(c, c);
-	__m128 ss = _mm_mul_ps(s, s);
-	
-	// mx = 2.0 * c * s * A;
-	__m128 c2 = _mm_mul_ps(twos, c);
-	__m128 c2s = _mm_mul_ps(c2, s);
-	__m128 mx = _mm_mul_ps(c2s, A);
-
-	// x = cc * u - mx + ss * v;
-	__m128 x0 = _mm_mul_ps(cc, u);
-	__m128 x1 = _mm_sub_ps(x0, mx);
-	__m128 x2 = _mm_mul_ps(ss, v);
-	__m128 x  = _mm_add_ps(x1, x2);
-
-	// y = ss * u + mx + cc * v;
-	__m128 y0 = _mm_mul_ps(ss, u);
-	__m128 y1 = _mm_add_ps(y0, mx);
-	__m128 y2 = _mm_mul_ps(cc, v);
-	__m128 y  = _mm_add_ps(y1, y2);
-
-
-	vtav.row[a].m128_f32[a] = x.m128_f32[0];
-	vtav.row[b].m128_f32[b] = y.m128_f32[0];
-}
-
-// ----------------------------------------------------------------------------
-
-static void rotate_xy(Mat4x4& vtav, Mat4x4& v, float c, float s, const int& a, const int& b) 
-{
-	 __m128 simd_u = _mm_set_ps(
-		vtav.row[0].m128_f32[3-b],
-		v.row[2].m128_f32[a],
-		v.row[1].m128_f32[a],
-		v.row[0].m128_f32[a]);
-
-	__m128 simd_v = _mm_set_ps(
-		vtav.row[1-a].m128_f32[2],
-		v.row[2].m128_f32[b],
-		v.row[1].m128_f32[b],
-		v.row[0].m128_f32[b]);
-
-	__m128 simd_c = _mm_load1_ps(&c);
-	__m128 simd_s = _mm_load1_ps(&s);
-
-	__m128 x0 = _mm_mul_ps(simd_c, simd_u);
-	__m128 x1 = _mm_mul_ps(simd_s, simd_v);
-	__m128 x = _mm_sub_ps(x0, x1);
-
-	__m128 y0 = _mm_mul_ps(simd_s, simd_u);
-	__m128 y1 = _mm_mul_ps(simd_c, simd_v);
-	__m128 y = _mm_add_ps(y0, y1);
-
-	v.row[0].m128_f32[a] = x.m128_f32[0];
-	v.row[1].m128_f32[a] = x.m128_f32[1];
-	v.row[2].m128_f32[a] = x.m128_f32[2];
-	vtav.row[0].m128_f32[3-b] = x.m128_f32[3];
-
-	v.row[0].m128_f32[b] = y.m128_f32[0];
-	v.row[1].m128_f32[b] = y.m128_f32[1];
-	v.row[2].m128_f32[b] = y.m128_f32[2];
-	vtav.row[1-a].m128_f32[2] = y.m128_f32[3];
-
-	vtav.row[a].m128_f32[b] = 0.f;
-}
-
-// ----------------------------------------------------------------------------
-
-static __m128 svd_solve_sym(Mat4x4& v, const Mat4x4& a) 
-{
-	Mat4x4 vtav = a;
-
-	for (int i = 0; i < SVD_NUM_SWEEPS; ++i) 
+	if (a_pq == 0.f)
 	{
-		__m128 c, s;
-
-		if (vtav.row[0].m128_f32[1] != 0.f)
-		{
-			givens_coeffs_sym(c, s, vtav, 0, 1);
-			rotateq_xy(vtav, c, s, 0, 1);
-			rotate_xy(vtav, v, c.m128_f32[1], s.m128_f32[1], 0, 1);
-			vtav.row[0].m128_f32[1] = 0.f;
-		}
-
-		if (vtav.row[0].m128_f32[2] != 0.f)
-		{
-			givens_coeffs_sym(c, s, vtav, 0, 2);
-			rotateq_xy(vtav, c, s, 0, 2);
-			rotate_xy(vtav, v, c.m128_f32[1], s.m128_f32[1], 0, 2);
-			vtav.row[0].m128_f32[2] = 0.f;
-		}
-
-		if (vtav.row[1].m128_f32[2] != 0.f)
-		{
-			givens_coeffs_sym(c, s, vtav, 1, 2);
-			rotateq_xy(vtav, c, s, 1, 2);
-			rotate_xy(vtav, v, c.m128_f32[2], s.m128_f32[2], 1, 2);
-			vtav.row[1].m128_f32[2] = 0.f;
-		}
+		return;
 	}
 
-	return _mm_set_ps(
-		0.f,
-		vtav.row[2].m128_f32[2],
-		vtav.row[1].m128_f32[1],
-		vtav.row[0].m128_f32[0]);
+	float c, s;
+	givens_coeffs_sym_scalar(a_pp, a_pq, a_qq, c, s);
+
+	const float cc = c * c;
+	const float ss = s * s;
+	const float mx = (2.f * c) * s * a_pq;
+	const float u = a_pp;
+	const float v = a_qq;
+	a_pp = (cc * u - mx) + ss * v;
+	a_qq = (ss * u + mx) + cc * v;
+	a_pq = 0.f;
+
+	const float pr = a_pr;
+	const float qr = a_qr;
+	a_pr = c * pr - s * qr;
+	a_qr = s * pr + c * qr;
+
+	const __m128 vc = _mm_set1_ps(c);
+	const __m128 vs = _mm_set1_ps(s);
+	const __m128 col_p = v_col_p;
+	const __m128 col_q = v_col_q;
+	v_col_p = _mm_sub_ps(_mm_mul_ps(vc, col_p), _mm_mul_ps(vs, col_q));
+	v_col_q = _mm_add_ps(_mm_mul_ps(vs, col_p), _mm_mul_ps(vc, col_q));
 }
 
 // ----------------------------------------------------------------------------
 
 static inline __m128 svd_invdet(const __m128& x)
 {
-	static const __m128 ones = _mm_set1_ps(1.f);
-	static const __m128 tol = _mm_set1_ps(PSUEDO_INVERSE_THRESHOLD);
+	const __m128 ones = _mm_set1_ps(1.f);
+	const __m128 tol = _mm_set1_ps(PSUEDO_INVERSE_THRESHOLD);
 
 	__m128 abs_x = vec4_abs(x);
 	__m128 one_over_x = _mm_div_ps(ones, x);
@@ -358,59 +223,56 @@ static inline __m128 svd_invdet(const __m128& x)
 
 // ----------------------------------------------------------------------------
 
-static void svd_pseudoinverse(Mat4x4& o, const __m128& sigma, const Mat4x4& v)
-{
-	const __m128 invdet = svd_invdet(sigma);
-
-	Mat4x4 m;
-	m.row[0] = _mm_mul_ps(v.row[0], invdet);
-	m.row[1] = _mm_mul_ps(v.row[1], invdet);
-	m.row[2] = _mm_mul_ps(v.row[2], invdet);
-	m.row[3] = _mm_set1_ps(0.f);
-
-	o.row[0].m128_f32[0] = vec4_dot(m.row[0], v.row[0]);
-	o.row[0].m128_f32[1] = vec4_dot(m.row[1], v.row[0]);
-	o.row[0].m128_f32[2] = vec4_dot(m.row[2], v.row[0]);
-	o.row[0].m128_f32[3] = 0.f;
-
-	o.row[1].m128_f32[0] = vec4_dot(m.row[0], v.row[1]);
-	o.row[1].m128_f32[1] = vec4_dot(m.row[1], v.row[1]);
-	o.row[1].m128_f32[2] = vec4_dot(m.row[2], v.row[1]);
-	o.row[1].m128_f32[3] = 0.f;
-
-	o.row[2].m128_f32[0] = vec4_dot(m.row[0], v.row[2]);
-	o.row[2].m128_f32[1] = vec4_dot(m.row[1], v.row[2]);
-	o.row[2].m128_f32[2] = vec4_dot(m.row[2], v.row[2]);
-	o.row[2].m128_f32[3] = 0.f;
-
-	o.row[3] = m.row[3];
-}
-
-// ----------------------------------------------------------------------------
-
-
 static void svd_solve_ATA_ATb(const Mat4x4& ATA, const __m128& ATb, __m128& x)
 {
-	Mat4x4 V;
-	V.row[0] = _mm_set_ps(0.f, 0.f, 0.f, 1.f);
-	V.row[1] = _mm_set_ps(0.f, 0.f, 1.f, 0.f);
-	V.row[2] = _mm_set_ps(0.f, 1.f, 0.f, 0.f);
-	V.row[3] = _mm_set_ps(0.f, 0.f, 0.f, 0.f);
+	float a00 = ATA.m[0][0];
+	float a01 = ATA.m[0][1];
+	float a02 = ATA.m[0][2];
+	float a11 = ATA.m[1][1];
+	float a12 = ATA.m[1][2];
+	float a22 = ATA.m[2][2];
 
-	const __m128 sigma = svd_solve_sym(V, ATA);
+	// Keep V column-major in 3 XMM registers so Givens rotations stay in registers.
+	__m128 vc0 = _mm_set_ps(0.f, 0.f, 0.f, 1.f);
+	__m128 vc1 = _mm_set_ps(0.f, 0.f, 1.f, 0.f);
+	__m128 vc2 = _mm_set_ps(0.f, 1.f, 0.f, 0.f);
 
-	// A = UEV^T; U = A / (E*V^T)
+	for (int i = 0; i < SVD_NUM_SWEEPS; ++i)
+	{
+		rotate_sym_pair(a00, a11, a01, a02, a12, vc0, vc1);
+		rotate_sym_pair(a00, a22, a02, a01, a12, vc0, vc2);
+		rotate_sym_pair(a11, a22, a12, a01, a02, vc1, vc2);
+	}
+
+	const __m128 sigma = _mm_set_ps(0.f, a22, a11, a00);
+	const __m128 invdet = svd_invdet(sigma);
+
+	// Transpose columns back to rows in registers to form V * diag(invdet) * V^T
+	// in the exact dot-product order of svd_pseudoinverse.
+	__m128 vr0 = vc0;
+	__m128 vr1 = vc1;
+	__m128 vr2 = vc2;
+	__m128 vr3 = _mm_setzero_ps();
+	_MM_TRANSPOSE4_PS(vr0, vr1, vr2, vr3);
+
+	const __m128 m0 = _mm_mul_ps(vr0, invdet);
+	const __m128 m1 = _mm_mul_ps(vr1, invdet);
+	const __m128 m2 = _mm_mul_ps(vr2, invdet);
+
 	Mat4x4 Vinv;
-	svd_pseudoinverse(Vinv, sigma, V);
+	Vinv.row[0] = _mm_set_ps(0.f, vec4_dot(m2, vr0), vec4_dot(m1, vr0), vec4_dot(m0, vr0));
+	Vinv.row[1] = _mm_set_ps(0.f, vec4_dot(m2, vr1), vec4_dot(m1, vr1), vec4_dot(m0, vr1));
+	Vinv.row[2] = _mm_set_ps(0.f, vec4_dot(m2, vr2), vec4_dot(m1, vr2), vec4_dot(m0, vr2));
+	Vinv.row[3] = _mm_setzero_ps();
+
 	x = vec4_mul_m4x4(ATb, Vinv);
 }
-
 
 // ----------------------------------------------------------------------------
 
 void qef_simd_add(
 	const __m128& p, const __m128& n,
-	Mat4x4& ATA, 
+	Mat4x4& ATA,
 	__m128& ATb,
 	__m128& pointaccum)
 {
@@ -433,7 +295,7 @@ void qef_simd_add(
 
 float qef_simd_calc_error(const Mat4x4& A, const __m128& x, const __m128& b)
 {
-	__m128 tmp =  vec4_mul_m4x4(x, A);
+	__m128 tmp = vec4_mul_m4x4(x, A);
 	tmp = _mm_sub_ps(b, tmp);
 
 	return vec4_dot(tmp, tmp);
@@ -442,12 +304,14 @@ float qef_simd_calc_error(const Mat4x4& A, const __m128& x, const __m128& b)
 // ----------------------------------------------------------------------------
 
 float qef_simd_solve(
-	const Mat4x4& ATA, 
+	const Mat4x4& ATA,
 	const __m128& ATb,
 	const __m128& pointaccum,
 	__m128& x)
 {
-	const __m128 masspoint = _mm_div_ps(pointaccum, _mm_set1_ps(pointaccum.m128_f32[3]));
+	const __m128 masspoint = _mm_div_ps(
+		pointaccum,
+		_mm_shuffle_ps(pointaccum, pointaccum, _MM_SHUFFLE(3, 3, 3, 3)));
 
 	__m128 p = vec4_mul_m4x4(masspoint, ATA);
 	p = _mm_sub_ps(ATb, p);
@@ -456,7 +320,7 @@ float qef_simd_solve(
 
 	const float error = qef_simd_calc_error(ATA, x, ATb);
 	x = _mm_add_ps(x, masspoint);
-		
+
 	return error;
 }
 
@@ -466,26 +330,22 @@ float qef_solve_from_points(
 	const __m128* positions,
 	const __m128* normals,
 	const int count,
-	__m128* solved_position) 
+	__m128* solved_position)
 {
-	__m128 pointaccum = _mm_set1_ps(0.f);
-	__m128 ATb = _mm_set1_ps(0.f);
+	__m128 pointaccum = _mm_setzero_ps();
+	__m128 ATb = _mm_setzero_ps();
 
 	Mat4x4 ATA;
-	ATA.row[0] = _mm_set1_ps(0.f);
-	ATA.row[1] = _mm_set1_ps(0.f);
-	ATA.row[2] = _mm_set1_ps(0.f);
-	ATA.row[3] = _mm_set1_ps(0.f);
-	
-	for (int i = 0; i < count && i < QEF_MAX_INPUT_COUNT; i++)	
+	ATA.row[0] = _mm_setzero_ps();
+	ATA.row[1] = _mm_setzero_ps();
+	ATA.row[2] = _mm_setzero_ps();
+	ATA.row[3] = _mm_setzero_ps();
+
+	for (int i = 0; i < count && i < QEF_MAX_INPUT_COUNT; i++)
 	{
 		qef_simd_add(positions[i], normals[i], ATA, ATb, pointaccum);
 	}
 
-	__declspec(align(16)) float x[4];
-	_mm_store_ps(x, ATb);
-	_mm_set_ps(0.f, x[2], x[1], x[0]);
-	
 	return qef_simd_solve(ATA, ATb, pointaccum, *solved_position);
 }
 
@@ -503,16 +363,25 @@ float qef_solve_from_points_4d(
 		return 0.f;
 	}
 
-	__m128 p[QEF_MAX_INPUT_COUNT];
-	__m128 n[QEF_MAX_INPUT_COUNT];
+	__m128 pointaccum = _mm_setzero_ps();
+	__m128 ATb = _mm_setzero_ps();
+
+	Mat4x4 ATA;
+	ATA.row[0] = _mm_setzero_ps();
+	ATA.row[1] = _mm_setzero_ps();
+	ATA.row[2] = _mm_setzero_ps();
+	ATA.row[3] = _mm_setzero_ps();
+
 	for (int i = 0; i < count; i++)
 	{
-		p[i] = _mm_load_ps(&positions[i * 4]);
-		n[i] = _mm_load_ps(&normals[i * 4]);
+		qef_simd_add(
+			_mm_load_ps(&positions[i * 4]),
+			_mm_load_ps(&normals[i * 4]),
+			ATA, ATb, pointaccum);
 	}
 
 	__m128 solved;
-	const float error = qef_solve_from_points(p, n, count, &solved);
+	const float error = qef_simd_solve(ATA, ATb, pointaccum, solved);
 	_mm_store_ps(solved_position, solved);
 	return error;
 }
@@ -531,16 +400,25 @@ float qef_solve_from_points_4d_interleaved(
 		return 0.f;
 	}
 
-	__m128 p[QEF_MAX_INPUT_COUNT];
-	__m128 n[QEF_MAX_INPUT_COUNT];
+	__m128 pointaccum = _mm_setzero_ps();
+	__m128 ATb = _mm_setzero_ps();
+
+	Mat4x4 ATA;
+	ATA.row[0] = _mm_setzero_ps();
+	ATA.row[1] = _mm_setzero_ps();
+	ATA.row[2] = _mm_setzero_ps();
+	ATA.row[3] = _mm_setzero_ps();
+
 	for (int i = 0; i < count; i++)
 	{
-		p[i] = _mm_load_ps(&data[(i * stride) + 0]);
-		n[i] = _mm_load_ps(&data[(i * stride) + 4]);
+		qef_simd_add(
+			_mm_load_ps(&data[(i * stride) + 0]),
+			_mm_load_ps(&data[(i * stride) + 4]),
+			ATA, ATb, pointaccum);
 	}
 
 	__m128 solved;
-	const float error = qef_solve_from_points(p, n, count, &solved);
+	const float error = qef_simd_solve(ATA, ATb, pointaccum, solved);
 	_mm_store_ps(solved_position, solved);
 	return error;
 }
@@ -559,26 +437,35 @@ float qef_solve_from_points_3d(
 		return 0.f;
 	}
 
-	__m128 p[QEF_MAX_INPUT_COUNT];
-	__m128 n[QEF_MAX_INPUT_COUNT];
+	__m128 pointaccum = _mm_setzero_ps();
+	__m128 ATb = _mm_setzero_ps();
+
+	Mat4x4 ATA;
+	ATA.row[0] = _mm_setzero_ps();
+	ATA.row[1] = _mm_setzero_ps();
+	ATA.row[2] = _mm_setzero_ps();
+	ATA.row[3] = _mm_setzero_ps();
+
 	for (int i = 0; i < count; i++)
 	{
 		const float* pos = &positions[i * 3];
 		const float* nrm = &normals[i * 3];
-		p[i] = _mm_set_ps(1.f, pos[2], pos[1], pos[0]);
-		n[i] = _mm_set_ps(0.f, nrm[2], nrm[1], nrm[0]);
+		qef_simd_add(
+			_mm_set_ps(1.f, pos[2], pos[1], pos[0]),
+			_mm_set_ps(0.f, nrm[2], nrm[1], nrm[0]),
+			ATA, ATb, pointaccum);
 	}
 
 	__m128 solved;
-	const float error = qef_solve_from_points(p, n, count, &solved);
+	const float error = qef_simd_solve(ATA, ATb, pointaccum, solved);
 
-	solved_position[0] = solved.m128_f32[0];
-	solved_position[1] = solved.m128_f32[1];
-	solved_position[2] = solved.m128_f32[2];
+	QEF_ALIGN16 float out[4];
+	_mm_store_ps(out, solved);
+	solved_position[0] = out[0];
+	solved_position[1] = out[1];
+	solved_position[2] = out[2];
 	return error;
 }
-
-
 
 #endif // QEF_INCLUDE_IMPL
 
